@@ -21,6 +21,17 @@ import {
 } from './tasks-db.js';
 import { createFleet, probeCapabilities, startWorkerHeartbeat, todayKey } from './fleet.js';
 import { createKiloRuns } from './kilo-runs.js';
+import { createSprints, buildStepPrompt, assignFleetRoles, STAGE_TEMPLATES, ROLES } from './sprint.js';
+import {
+  createRunnerRegistry, createDshRunner, createOllamaRunner, createFleetRunner, createPreviewGuard,
+} from './runners.js';
+import {
+  createSprint, getSprint, listSprints, updateSprint, addSprintStep, listSprintSteps,
+  getSprintStep, updateSprintStep, nextPendingStep, addSprintFeed, listSprintFeed,
+  resetInterruptedSprints, listSprintStepsForTask,
+} from './sprints-db.js';
+import { proxyRequest } from './proxy.js';
+import { createWebSearch, WEB_SEARCH_TOOL } from './web-search.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -30,6 +41,10 @@ const PORT = process.env.PORT || 3000;
 const OLLAMA_URL = process.env.OLLAMA_URL || 'http://localhost:11434';
 const KILO_URL = process.env.KILO_URL || 'http://127.0.0.1:7777';
 
+// Web search for the chat agent. Without EXA_API_KEY the route answers 503 and
+// the rest of the app runs unchanged.
+const webSearch = createWebSearch();
+
 // -------------------------------------------------------------
 // Fleet configuration
 // -------------------------------------------------------------
@@ -37,7 +52,7 @@ const ROLE = String(process.env.NODE_ROLE || 'master').toLowerCase() === 'worker
 const MASTER_URL = String(process.env.MASTER_URL || '').replace(/\/+$/, '');
 const FLEET_TOKEN = String(process.env.FLEET_TOKEN || '');
 const PUBLIC_MODE = ['1', 'true', 'yes', 'on'].includes(String(process.env.PUBLIC_MODE || '').toLowerCase());
-const PUBLIC_URL = String(process.env.PUBLIC_URL || '').replace(/\/+$/, '');
+let PUBLIC_URL = String(process.env.PUBLIC_URL || '').replace(/\/+$/, '');
 
 // POV (pdfcraft) is proxied under our own origin so its same-origin postMessage
 // bridge works: the workspace PDF goes in, saves come back into the workspace.
@@ -50,7 +65,7 @@ const SELF_ID = ROLE === 'worker'
   ? String(process.env.WORKER_ID || `${os.hostname().toLowerCase().replace(/[^a-z0-9-]/g, '-')}-${PORT}`)
   : 'master';
 const SELF_NAME = String(process.env.WORKER_NAME || (ROLE === 'worker' ? os.hostname() : 'masternode'));
-const SELF_URL = PUBLIC_URL || `http://localhost:${PORT}`;
+let SELF_URL = PUBLIC_URL || `http://localhost:${PORT}`;
 let activeLinkToken = String(process.env.HOST_LINK_TOKEN || '') || null;
 const MEMORY_DIR = path.join(__dirname, 'memory');
 const UPLOADS_DIR = path.join(__dirname, 'uploads');
@@ -76,6 +91,14 @@ const SHARED_FS_ROOT = path.resolve(process.env.SHARED_FS_ROOT || __dirname).toL
 const SHARED_FS_DENY = new Set(['data', 'node_modules', 'memory', '.git', '.freebuff', '.tools', '.env', '.env.local']);
 
 app.use(cors());
+
+// Lightweight counters served by /api/metrics (Stage 3: observability).
+const METRICS = { startedAt: Date.now(), requests: 0, errors: 0, proxy: 0, dispatch: 0 };
+app.use((req, res, next) => {
+  METRICS.requests++;
+  res.on('finish', () => { if (res.statusCode >= 500) METRICS.errors++; });
+  next();
+});
 
 // -------------------------------------------------------------
 // Fleet security helpers
@@ -114,11 +137,45 @@ function basicAuthOk(req) {
   return idx > -1 && decoded.slice(0, idx) === BASIC_AUTH_USER && decoded.slice(idx + 1) === BASIC_AUTH_PASS;
 }
 
+// A request arriving through the public tunnel still has the tunnel hostname in
+// its Host header, even though cloudflared connects from loopback.
+// Sitting at this machine means the browser talked to a loopback host. The client
+// IP alone is not enough: cloudflared also connects from 127.0.0.1, so a tunnel
+// whose URL no longer matches PUBLIC_URL would otherwise look like the operator.
+function isLoopbackHost(req) {
+  const host = String(req.headers.host || '').toLowerCase().replace(/:\d+$/, '');
+  return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+}
+
 // Rotating public link: only today's token (or its cookie) opens the app when PUBLIC_MODE is on.
+const LINK_EXPIRED_PAGE = '<!doctype html><title>Link expired</title><p style="font-family:system-ui;padding:24px">This daily link is no longer valid. Ask the master node for today&rsquo;s link.</p>';
 if (PUBLIC_MODE) {
   app.use((req, res, next) => {
-    if (!activeLinkToken) return next();
-    if (req.path === '/api/fleet/join' || req.path === '/api/fleet/heartbeat' || req.path === '/api/fleet/run' || req.path.startsWith('/api/fleet/run/')) {
+    // Machine-to-machine entry points authenticate themselves (FLEET_TOKEN), so
+    // they stay reachable through a public tunnel without today's link.
+    if (req.path === '/api/fleet/join' || req.path === '/api/fleet/heartbeat' || req.path === '/api/fleet/run'
+      || req.path.startsWith('/api/fleet/run/')
+      || req.path.startsWith('/proxy/kilo') || req.path.startsWith('/proxy/ollama')) {
+      return next();
+    }
+    // Health is what an operator or monitor polls. A request that arrived through
+    // the public tunnel (its Host is PUBLIC_URL) needs the fleet token; a local
+    // one needs no visitor link. Cloudflared connects from loopback, so the Host
+    // header is what tells the two apart.
+    if (req.path === '/api/health' && (hasFleetToken(req) || isLoopbackHost(req))) {
+      return next();
+    }
+    // Sitting at this machine is itself authorization: cloudflared connects from
+    // loopback too, so a real tunnel request is recognised by its Host header.
+    if (isLoopbackHost(req)) {
+      req.workspaceScope = 'full';
+      return next();
+    }
+    // The fleet token is the machine credential. A worker that presents it proxies
+    // the roster, calendar and sprint routes to this master; without this branch the
+    // gate answered those with "Link expired" and the worker UI looked broken.
+    if (hasFleetToken(req)) {
+      req.workspaceScope = 'full';
       return next();
     }
     // The operator's Basic auth is the stable credential; it opens the app without a link.
@@ -129,15 +186,26 @@ if (PUBLIC_MODE) {
     if (sameSecret(req.query.t, activeLinkToken)) {
       res.setHeader('Set-Cookie', `cops_link=${encodeURIComponent(activeLinkToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400`);
       req.fleetLinkOk = true;
+      // Trade the token for the cookie and drop it from the address bar, so the
+      // page the visitor ends up on is not a credential they might share again.
+      if (req.method === 'GET' && !req.path.startsWith('/api/')) {
+        const clean = new URL(req.originalUrl, 'http://app.local');
+        clean.searchParams.delete('t');
+        return res.redirect(302, clean.pathname + clean.search);
+      }
       return next();
     }
+    // Fail closed: a node with PUBLIC_MODE on but no link token yet (a worker that
+    // auto-tunnels before the rotation reaches it) must not serve the app to the
+    // public just because this node is not today's host.
+    if (!activeLinkToken) return res.status(401).type('html').send(LINK_EXPIRED_PAGE);
     const cookies = String(req.headers.cookie || '').split(';').map(p => p.trim());
     const linkCookie = cookies.find(p => p.startsWith('cops_link='));
     if (linkCookie && sameSecret(decodeURIComponent(linkCookie.slice('cops_link='.length)), activeLinkToken)) {
       req.fleetLinkOk = true;
       return next();
     }
-    res.status(401).type('html').send('<!doctype html><title>Link expired</title><p style="font-family:system-ui;padding:24px">This daily link is no longer valid. Ask the master node for today&rsquo;s link.</p>');
+    res.status(401).type('html').send(LINK_EXPIRED_PAGE);
   });
 
   // Workspace sharing for people holding today's link: files, documents and the
@@ -161,6 +229,26 @@ if (PUBLIC_MODE) {
   });
 }
 
+// Engine proxies. Mounted before express.json() so request bodies stream through
+// untouched (Kilo and Ollama both answer with event streams that must not be
+// buffered), and behind the fleet token so a public tunnel never becomes an open
+// relay to this machine's engines. (Stage 2: connectivity.)
+app.use('/proxy/kilo', fleetRateLimit, requireFleetTokenStrict, (req, res) => {
+  METRICS.proxy++;
+  proxyRequest(req, res, {
+    targetUrl: KILO_URL,
+    path: req.originalUrl.slice('/proxy/kilo'.length) || '/',
+    headers: { 'x-kilo-directory': KILO_DIRECTORY },
+  }).catch((err) => { if (!res.headersSent) res.status(502).json({ error: err.message }); });
+});
+app.use('/proxy/ollama', fleetRateLimit, requireFleetTokenStrict, (req, res) => {
+  METRICS.proxy++;
+  proxyRequest(req, res, {
+    targetUrl: OLLAMA_URL,
+    path: req.originalUrl.slice('/proxy/ollama'.length) || '/',
+  }).catch((err) => { if (!res.headersSent) res.status(502).json({ error: err.message }); });
+});
+
 app.use(express.json({ limit: '50mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 app.use('/uploads', express.static(UPLOADS_DIR));
@@ -171,7 +259,7 @@ fs.ensureDirSync(UPLOADS_DIR);
 
 // Worker nodes read the shared calendar and roster from the master, so the master
 // stays the only writer to the shared SQLite database.
-const MASTER_PROXY_PATHS = ['/api/tasks', '/api/calendar', '/api/fleet/workers', '/api/fleet/today', '/api/fleet/events', '/api/fleet/rotate', '/api/fleet/dispatch'];
+const MASTER_PROXY_PATHS = ['/api/tasks', '/api/calendar', '/api/fleet/workers', '/api/fleet/today', '/api/fleet/events', '/api/fleet/rotate', '/api/fleet/dispatch', '/api/sprints', '/api/automations'];
 if (ROLE === 'worker' && MASTER_URL) {
   app.use((req, res, next) => {
     if (!MASTER_PROXY_PATHS.some(p => req.path === p || req.path.startsWith(p + '/'))) return next();
@@ -367,14 +455,48 @@ const FS_TOOLS = [
         required: ['filename']
       }
     }
-  }
+  },
+  WEB_SEARCH_TOOL
 ];
 
-// Helper to execute filesystem tools
+const FS_TOOL_NAMES = new Set(FS_TOOLS.filter(t => t.function).map(t => t.function.name));
+
+// Smaller models often print the call as text instead of emitting tool_calls:
+//   {"name": "read_file", "arguments": {"filepath": "a.txt"}}
+// Without this the request looks like it read a file when nothing touched disk.
+function parseTextToolCall(text) {
+  if (!text || typeof text !== 'string') return null;
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/);
+  for (const raw of [fenced ? fenced[1] : null, text]) {
+    if (!raw) continue;
+    const start = raw.indexOf('{');
+    const end = raw.lastIndexOf('}');
+    if (start === -1 || end <= start) continue;
+    let obj = null;
+    try { obj = JSON.parse(raw.slice(start, end + 1)); } catch { continue; }
+    if (!obj || typeof obj !== 'object') continue;
+    const fn = obj.function && typeof obj.function === 'object' ? obj.function : null;
+    const name = obj.name || obj.tool || fn?.name;
+    let args = obj.arguments ?? obj.args ?? obj.parameters ?? obj.input ?? fn?.arguments ?? {};
+    if (typeof args === 'string') { try { args = JSON.parse(args); } catch { args = {}; } }
+    if (name && FS_TOOL_NAMES.has(name) && args && typeof args === 'object') return { name, args };
+  }
+  return null;
+}
+
+// Helper to execute the agent's tools (files, documents, PDFs, web search).
 async function executeTool(name, args, req) {
+  args = args && typeof args === 'object' ? args : {};
+  // A model that emits a call without its required path must get an answer back,
+  // not a crash that fails the whole chat turn. The guidance in the error is what
+  // small models read before their next attempt.
+  const needsPath = ['read_file', 'write_file', 'read_document_text', 'edit_pdf'];
+  if (needsPath.includes(name) && (typeof args.filepath !== 'string' || !args.filepath.trim())) {
+    return { error: `${name} needs a filepath argument` };
+  }
   if (name === 'list_directory') {
     const target = args.dirpath && args.dirpath !== '.' ? path.resolve(args.dirpath) : __dirname;
-    if (!isPathAllowed(target, req)) return { error: `Access denied to path: ${target}` };
+    if (!isPathAllowed(target, req)) return { error: `Path is outside the workspace: ${target}. Use a workspace-relative path such as "package.json".` };
     const exists = await fs.pathExists(target);
     if (!exists) return { error: `Directory not found: ${target}` };
     const entries = await fs.readdir(target, { withFileTypes: true });
@@ -384,7 +506,7 @@ async function executeTool(name, args, req) {
 
   if (name === 'read_file') {
     const target = path.resolve(__dirname, args.filepath);
-    if (!isPathAllowed(target, req)) return { error: `Access denied to path: ${target}` };
+    if (!isPathAllowed(target, req)) return { error: `Path is outside the workspace: ${target}. Use a workspace-relative path such as "package.json".` };
     const exists = await fs.pathExists(target);
     if (!exists) return { error: `File not found: ${target}` };
     const stat = await fs.stat(target);
@@ -395,7 +517,7 @@ async function executeTool(name, args, req) {
 
   if (name === 'write_file') {
     const target = path.resolve(__dirname, args.filepath);
-    if (!isPathAllowed(target, req)) return { error: `Access denied to path: ${target}` };
+    if (!isPathAllowed(target, req)) return { error: `Path is outside the workspace: ${target}. Use a workspace-relative path such as "package.json".` };
     if (!canWriteWorkspace(req)) return { error: 'This link has read-only workspace access' };
     await fs.outputFile(target, args.content || '');
     return { success: true, filepath: target, bytesWritten: (args.content || '').length };
@@ -403,7 +525,7 @@ async function executeTool(name, args, req) {
 
   if (name === 'read_document_text') {
     const target = path.resolve(__dirname, args.filepath);
-    if (!isPathAllowed(target, req)) return { error: `Access denied to path: ${target}` };
+    if (!isPathAllowed(target, req)) return { error: `Path is outside the workspace: ${target}. Use a workspace-relative path such as "package.json".` };
     const exists = await fs.pathExists(target);
     if (!exists) return { error: `File not found: ${target}` };
     try {
@@ -416,7 +538,7 @@ async function executeTool(name, args, req) {
 
   if (name === 'edit_pdf') {
     const target = path.resolve(__dirname, args.filepath);
-    if (!isPathAllowed(target, req)) return { error: `Access denied to path: ${target}` };
+    if (!isPathAllowed(target, req)) return { error: `Path is outside the workspace: ${target}. Use a workspace-relative path such as "package.json".` };
     const exists = await fs.pathExists(target);
     if (!exists) return { error: `File not found: ${target}` };
     try {
@@ -444,6 +566,14 @@ async function executeTool(name, args, req) {
     return { success: true, filepath: target, message: 'File ready for use' };
   }
 
+  if (name === 'web_search') {
+    try {
+      return await webSearch.search(args.query, { numResults: args.numResults });
+    } catch (err) {
+      return { error: err.message };
+    }
+  }
+
   return { error: `Unknown tool: ${name}` };
 }
 
@@ -451,14 +581,54 @@ async function executeTool(name, args, req) {
 // API Endpoints
 // -------------------------------------------------------------
 
-// Health check
+// Cheap liveness for the sprint preview guardrail: answers while the process can
+// serve, without probing the engines that a long run may be occupying.
+app.get('/api/ping', (req, res) => res.json({ ok: true, role: ROLE, at: new Date().toISOString() }));
+
+// Health check: one call tells an operator what this node can do right now.
 app.get('/api/health', async (req, res) => {
   let ollamaStatus = 'offline';
   try {
-    const check = await fetch(`${OLLAMA_URL}/api/tags`, { signal: AbortSignal.timeout(2000) });
+    // /api/version answers while the model is generating; /api/tags can queue
+    // behind a long run and make a busy node look offline.
+    const check = await fetch(`${OLLAMA_URL}/api/version`, { signal: AbortSignal.timeout(4000) });
     if (check.ok) ollamaStatus = 'online';
   } catch { ollamaStatus = 'unreachable'; }
-  res.json({ status: 'ok', ollama: OLLAMA_URL, ollamaStatus, workspace: __dirname, platform: process.platform, povMode: POV_MODE });
+
+  let kiloStatus = 'offline';
+  try {
+    const check = await fetch(`${KILO_URL}/global/health`, { signal: AbortSignal.timeout(4000) });
+    if (check.ok) kiloStatus = 'online';
+  } catch { kiloStatus = 'unreachable'; }
+
+  const uptimeSec = Math.round((Date.now() - METRICS.startedAt) / 1000);
+  res.json({
+    status: 'ok',
+    ollama: OLLAMA_URL, ollamaStatus,
+    kilo: KILO_URL, kiloStatus,
+    kiloRuns: kiloRuns.activeRuns().map(r => ({
+      id: r.id, sessionId: r.sessionId, status: r.status, elapsedMs: r.elapsedMs, waiting: !!r.waiting,
+    })),
+    workspace: __dirname, platform: process.platform, povMode: POV_MODE,
+    webSearch: webSearch.configured ? 'configured' : 'missing EXA_API_KEY',
+    role: ROLE, node: SELF_ID, tunnel: PUBLIC_URL || null,
+    uptimeSec,
+    requests: METRICS.requests,
+  });
+});
+
+// Counters plus per-worker circuit state, for the dashboard and monitoring.
+app.get('/api/metrics', fleetRateLimit, requireFleetRead, (req, res) => {
+  res.json({
+    uptimeSec: Math.round((Date.now() - METRICS.startedAt) / 1000),
+    requests: METRICS.requests,
+    errors5xx: METRICS.errors,
+    proxyRequests: METRICS.proxy,
+    dispatches: METRICS.dispatch,
+    kiloRuns: kiloRuns.activeRuns().map(r => ({ id: r.id, sessionId: r.sessionId, elapsedMs: r.elapsedMs })),
+    workers: typeof fleet.health === 'function' ? fleet.health() : {},
+    memoryMb: Math.round(process.memoryUsage().rss / 1048576),
+  });
 });
 
 // List Ollama models
@@ -470,6 +640,22 @@ app.get('/api/models', async (req, res) => {
     res.json(data);
   } catch (err) {
     res.status(502).json({ error: `Cannot reach Ollama at ${OLLAMA_URL}: ${err.message}`, models: [] });
+  }
+});
+
+// Web search through Exa, used by the chat agent's web_search tool and by the UI.
+// This spends the node's Exa quota, so on a public node it needs the fleet token
+// or Basic auth, the same rule as tool execution.
+app.post('/api/web/search', fleetRateLimit, async (req, res) => {
+  if (PUBLIC_MODE && !hasFleetToken(req) && !basicAuthOk(req)) {
+    return res.status(403).json({ error: 'Web search requires the fleet token' });
+  }
+  try {
+    const { query, numResults, includeDomains, excludeDomains, category } = req.body || {};
+    const result = await webSearch.search(query, { numResults, includeDomains, excludeDomains, category });
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(err.status || 502).json({ error: err.message });
   }
 });
 
@@ -754,6 +940,7 @@ app.get('/api/memory/list', async (req, res) => {
 
 // Chat with Ollama (Streaming, Agent tool-calling, document-aware)
 app.post('/api/chat', async (req, res) => {
+  res.setHeader('X-Accel-Buffering', 'no');
   try {
     let { messages, system, model = 'qwen2.5-coder:1.5b', stream = true, enableTools = false, activeDocumentPath } = req.body;
     if (!messages || !Array.isArray(messages)) return res.status(400).json({ error: 'messages array required' });
@@ -768,7 +955,9 @@ CRITICAL INSTRUCTIONS - READ CAREFULLY:
 3. When analyzing an attached file, quote its actual content. Do not fabricate details not present in the file.
 4. If a file is empty or minimal, say so. Do not expand it into a full system or project.
 5. Be accurate, helpful, and concise. Format code blocks with language identifiers.
-6. When answering code or file questions, ground every claim in the actual file content visible to you.`;
+6. When answering code or file questions, ground every claim in the actual file content visible to you.
+7. You can use read_file, list_directory, read_document_text and write_file on the workspace. Read a file before describing or editing it, and use write_file when the user asks you to save or change a file instead of only printing code.
+8. Tool paths are workspace-relative: call read_file with {"filepath": "package.json"}, never an absolute or invented path such as C:\\path\\to\\file.`;
 
     let effectiveSystem = system ? `${defaultSystem}\n\n${system}` : defaultSystem;
 
@@ -804,24 +993,66 @@ CRITICAL INSTRUCTIONS - READ CAREFULLY:
     if (req.body.options && typeof req.body.options === 'object') requestPayload.options = { ...requestPayload.options, ...req.body.options };
     if (enableTools && !stream) requestPayload.tools = FS_TOOLS;
 
-    // Resolve tool calls up front when enabled, then stream the final answer.
-if (enableTools) {
-  const toolRes = await fetch(`${OLLAMA_URL}/api/chat`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model, messages, system: effectiveSystem, stream: false, tools: FS_TOOLS, options: requestPayload.options })
-  });
-  if (toolRes.ok) {
-    const toolData = await toolRes.json();
-    if (toolData.message && Array.isArray(toolData.message.tool_calls) && toolData.message.tool_calls.length) {
-      const toolResults = [];
-      for (const tc of toolData.message.tool_calls) {
-        const result = await executeTool(tc.function.name, tc.function.arguments || {}, req);
-        toolResults.push({ role: 'tool', content: JSON.stringify(result) });
+    // Resolve tool calls before streaming, and keep going while the model asks for
+    // more: reading a file then writing another needs more than one round. Every
+    // executed call is reported on the stream so the chat can show what touched disk.
+    const toolRuns = [];
+    const ranTools = new Set();
+    if (enableTools) {
+      for (let round = 0; round < 4; round++) {
+        const toolRes = await fetch(`${OLLAMA_URL}/api/chat`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model, messages, system: effectiveSystem, stream: false, tools: FS_TOOLS, options: requestPayload.options })
+        });
+        if (!toolRes.ok) break;
+        const toolData = await toolRes.json().catch(() => null);
+        const nativeCalls = toolData && toolData.message && Array.isArray(toolData.message.tool_calls)
+          ? toolData.message.tool_calls
+          : [];
+        let calls = nativeCalls;
+        if (!calls.length) {
+          const guess = parseTextToolCall(toolData && toolData.message ? toolData.message.content : '');
+          if (guess) calls = [{ function: { name: guess.name, arguments: guess.args } }];
+        }
+        if (!calls.length) break;
+        const signature = (tc) => (tc.function?.name || '') + ':' + JSON.stringify(tc.function?.arguments || {});
+        // Small models can loop on the same call; one execution of it is enough.
+        if (calls.every(tc => ranTools.has(signature(tc)))) break;
+        const toolResults = [];
+        for (const tc of calls) {
+          let args = tc.function && tc.function.arguments;
+          if (!args) args = {};
+          if (typeof args === 'string') { try { args = JSON.parse(args); } catch { args = {}; } }
+          const name = (tc.function && tc.function.name) || 'unknown';
+          ranTools.add(name + ':' + JSON.stringify(args));
+          let result;
+          try {
+            result = await executeTool(name, args, req);
+          } catch (err) {
+            result = { error: err.message };
+          }
+          toolResults.push({ role: 'tool', content: JSON.stringify(result) });
+          toolRuns.push({
+            name,
+            ok: !result.error,
+            path: result.filepath || args.filepath || args.dirpath || null,
+            error: result.error || null,
+          });
+        }
+        const assistantMessage = nativeCalls.length
+          ? toolData.message
+          : {
+              role: 'assistant',
+              content: '',
+              tool_calls: calls.map((tc, idx) => ({
+                id: 'call_' + round + '_' + idx,
+                type: 'function',
+                function: { name: tc.function.name, arguments: tc.function.arguments || {} },
+              })),
+            };
+        messages = [...messages, assistantMessage, ...toolResults];
       }
-      messages = [...messages, toolData.message, ...toolResults];
     }
-  }
-}
 
 const ollamaResponse = await fetch(`${OLLAMA_URL}/api/chat`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(requestPayload)
@@ -836,6 +1067,7 @@ const ollamaResponse = await fetch(`${OLLAMA_URL}/api/chat`, {
       res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
       res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('Connection', 'keep-alive');
+      for (const run of toolRuns) res.write(JSON.stringify({ tool: run }) + '\n');
       for await (const chunk of ollamaResponse.body) res.write(chunk);
       res.end();
     } else {
@@ -972,7 +1204,7 @@ async function runKiloTask(prompt, agent = 'master') {
   return finished.text;
 }
 
-async function runOllamaTask(prompt) {
+async function runOllamaTask(prompt, { onDelta } = {}) {
   let model = process.env.FLEET_OLLAMA_MODEL || '';
   if (!model) {
     const tagsRes = await fetch(`${OLLAMA_URL}/api/tags`, { signal: AbortSignal.timeout(5000) });
@@ -981,18 +1213,47 @@ async function runOllamaTask(prompt) {
     model = (tags.models || [])[0]?.name || '';
   }
   if (!model) throw new Error('No Ollama model installed');
+  let full = '';
   const res = await fetch(`${OLLAMA_URL}/api/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model, messages: [{ role: 'user', content: prompt }], stream: false }),
+    body: JSON.stringify({ model, messages: [{ role: 'user', content: prompt }], stream: true }),
     signal: AbortSignal.timeout(170000),
   });
   if (!res.ok) throw new Error(`Ollama error (${res.status})`);
-  const data = await res.json();
-  return data.message?.content || '';
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue;
+        const payload = line.slice(6);
+        if (payload === '[DONE]') continue;
+        try {
+          const chunk = JSON.parse(payload);
+          const content = chunk.message?.content || '';
+          if (content) {
+            full += content;
+            if (onDelta) onDelta(content);
+          }
+          if (chunk.done) break;
+        } catch { /* ignore malformed chunks */ }
+      }
+      if (full && res && typeof res.body === 'object') { /* keep reading */ }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return full;
 }
 
-async function runTaskOnLocalEngine(task) {
+async function runTaskOnLocalEngine(task, { onDelta } = {}) {
   const prompt = buildTaskPrompt(task);
   const need = task.needs || 'any';
   const caps = fleet.getCapabilities();
@@ -1006,7 +1267,32 @@ async function runTaskOnLocalEngine(task) {
   let lastError = null;
   for (const engine of engines) {
     try {
-      const text = engine === 'kilo' ? await runKiloTask(prompt, task.agent || 'master') : await runOllamaTask(prompt);
+      let text;
+      if (engine === 'kilo') {
+        const sessionRes = await fetch(`${KILO_URL}/session`, {
+          method: 'POST',
+          headers: kiloHeaders(),
+          body: JSON.stringify({ title: 'Fleet task', agent: task.agent || 'master' }),
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!sessionRes.ok) throw new Error(`Kilo session error (${sessionRes.status})`);
+        const session = await sessionRes.json();
+        if (!session.id) throw new Error('Kilo session id missing');
+        const { run } = await kiloRuns.start({
+          sessionId: session.id,
+          prompt,
+          agent: task.agent || 'master',
+          model: process.env.FLEET_KILO_MODEL || undefined,
+        });
+        // Store runId on the task so the SSE stream can surface live text.
+        try { updateTask(task.id, { kilo_session_id: session.id, kilo_run_id: run.id }); } catch { /* best effort */ }
+        const budget = Number(process.env.KILO_TASK_TIMEOUT_MS || 30 * 60 * 1000);
+        const finished = await kiloRuns.waitFor(run.id, budget);
+        if (!finished.text.trim()) throw new Error('Kilo returned an empty answer');
+        text = finished.text;
+      } else {
+        text = await runOllamaTask(prompt, { onDelta });
+      }
       return { ok: true, engine, text };
     } catch (err) { lastError = err; }
   }
@@ -1166,6 +1452,115 @@ app.get('/api/kilo/run/:runId', (req, res) => {
   res.json({ ...kiloRuns.snapshot(run, Number(req.query.offset) || 0), runId: run.id });
 });
 
+// Stream live text deltas from a running Kilo run via SSE.
+app.get('/api/kilo/run/:runId/stream', (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+  let sent = 0;
+  const flush = () => {
+    const current = kiloRuns.get(req.params.runId);
+    if (!current) { res.write('event: close\ndata: {}\n\n'); end(); return; }
+    if (current.text.length > sent) {
+      res.write(`data: ${JSON.stringify({ delta: current.text.slice(sent), offset: current.text.length })}\n\n`);
+      sent = current.text.length;
+    }
+    if (current.status !== 'running') {
+      res.write(`data: ${JSON.stringify({ done: true, text: current.text, status: current.status, error: current.error })}\n\n`);
+      end();
+    }
+  };
+  const unsub = kiloRuns.subscribe(flush);
+  const heartbeat = setInterval(() => {
+    const current = kiloRuns.get(req.params.runId);
+    if (!current) return;
+    res.write(`data: ${JSON.stringify({ status: current.status, waiting: !!current.waiting, elapsedMs: Date.now() - (current.startedMs || Date.now()) })}\n\n`);
+  }, 5000);
+  const end = () => { clearInterval(heartbeat); unsub(); try { res.end(); } catch {} };
+  res.on('close', () => end());
+  flush();
+});
+
+// Stream live Ollama chat output via SSE. Body: { model?, prompt, stream?: true }
+// Each SSE data frame contains { delta, done, text, model }.
+app.post('/api/ollama/chat/stream', async (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  let model = process.env.FLEET_OLLAMA_MODEL || '';
+  if (!model) {
+    try {
+      const tagsRes = await fetch(`${OLLAMA_URL}/api/tags`, { signal: AbortSignal.timeout(5000) });
+      const tags = await tagsRes.json();
+      model = (tags.models || [])[0]?.name || '';
+    } catch { /* fall through to error below */ }
+  }
+  if (!model) {
+    res.write(`event: error\ndata: ${JSON.stringify({ error: 'No Ollama model installed' })}\n\n`);
+    return res.end();
+  }
+
+  const { prompt } = req.body || {};
+  if (!prompt) {
+    res.write(`event: error\ndata: ${JSON.stringify({ error: 'prompt required' })}\n\n`);
+    return res.end();
+  }
+
+  let sent = 0;
+  const safeWrite = (data) => {
+    try { res.write(`data: ${JSON.stringify(data)}\n\n`); } catch { /* client gone */ }
+  };
+
+  try {
+    let full = '';
+    const res2 = await fetch(`${OLLAMA_URL}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model, messages: [{ role: 'user', content: prompt }], stream: true }),
+      signal: AbortSignal.timeout(170000),
+    });
+    if (!res2.ok) throw new Error(`Ollama error (${res2.status})`);
+    const reader = res2.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        for (const line of lines) {
+          if (!line.startsWith('data: ')) continue;
+          const payload = line.slice(6);
+          if (payload === '[DONE]') continue;
+          try {
+            const chunk = JSON.parse(payload);
+            const content = chunk.message?.content || '';
+            if (content) {
+              full += content;
+              safeWrite({ delta: content, offset: full.length });
+            }
+            if (chunk.done) break;
+          } catch { /* ignore malformed chunks */ }
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    safeWrite({ done: true, text: full, model });
+  } catch (err) {
+    safeWrite({ error: err.message });
+  } finally {
+    res.end();
+  }
+});
+
 // Stop a run but keep whatever text it already produced.
 app.post('/api/kilo/run/:runId/stop', (req, res) => {
   const run = kiloRuns.stop(req.params.runId);
@@ -1280,6 +1675,25 @@ app.delete('/api/tasks/:id', (req, res) => {
   try { deleteTask(req.params.id); res.json({ success: true }); } catch (err) { handleTaskError(res, err); }
 });
 
+// Everything that happened to a task: its own result plus every sprint stage it
+// was planned into or ran as, with the owning sprint's goal for context.
+app.get('/api/tasks/:id/outcome', (req, res) => {
+  try {
+    const task = getTask(req.params.id);
+    if (!task) return res.status(404).json({ error: 'task not found' });
+    const steps = listSprintStepsForTask(task.id).map(step => {
+      const sprint = getSprint(step.sprint_id);
+      return {
+        ...step,
+        sprint_goal: sprint ? sprint.goal : '',
+        sprint_status: sprint ? sprint.status : '',
+        sprint_created_at: sprint ? sprint.created_at : null,
+      };
+    });
+    res.json({ task, steps });
+  } catch (err) { handleTaskError(res, err); }
+});
+
 // Tool execution endpoint
 app.post('/api/tools/execute', async (req, res) => {
   try {
@@ -1304,6 +1718,9 @@ const fleet = createFleet({
   selfId: SELF_ID,
   selfName: SELF_NAME,
   runLocalTask: runTaskOnLocalEngine,
+  // Sprint steps name their role; only workers that serve that capability tier are
+  // preferred, so a long sprint spreads work across the whole fleet.
+  roleForWorker,
   onLinkToken: (token) => { activeLinkToken = token || null; },
   staleMs: 45000,
 });
@@ -1323,7 +1740,7 @@ function fleetRateLimit(req, res, next) {
 // Machine-to-machine calls need the shared token once one is configured.
 function requireFleetTokenStrict(req, res, next) {
   if (!FLEET_TOKEN) {
-    if (isPrivateClient(req)) return next();
+    if (isLoopbackHost(req)) return next();
     return res.status(401).json({ error: 'FLEET_TOKEN is required for remote fleet calls' });
   }
   if (hasFleetToken(req)) return next();
@@ -1333,7 +1750,7 @@ function requireFleetTokenStrict(req, res, next) {
 // Roster/calendar views plus the dashboard's own actions (dispatch, rotate) are
 // available to the local browser and to anyone already unlocked by today's link.
 function requireFleetRead(req, res, next) {
-  if (!FLEET_TOKEN || hasFleetToken(req) || isPrivateClient(req) || req.fleetLinkOk) return next();
+  if (!FLEET_TOKEN || hasFleetToken(req) || isLoopbackHost(req) || req.fleetLinkOk) return next();
   return res.status(401).json({ error: 'Fleet token required' });
 }
 
@@ -1380,6 +1797,7 @@ app.delete('/api/fleet/workers/:id', fleetRateLimit, requireFleetTokenStrict, (r
 // Capability-aware dispatch: pick the least-loaded worker that can actually run the task.
 app.post('/api/fleet/dispatch/:taskId', fleetRateLimit, requireFleetRead, async (req, res) => {
   try {
+    METRICS.dispatch++;
     const outcome = await fleet.dispatch(req.params.taskId);
     res.status(outcome.ok ? 200 : 409).json(outcome);
   } catch (err) {
@@ -1396,6 +1814,389 @@ app.post('/api/fleet/run/:taskId', fleetRateLimit, requireFleetTokenStrict, asyn
     const result = await runTaskOnLocalEngine(task);
     res.status(result.ok ? 200 : 502).json(result);
   } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// -------------------------------------------------------------
+// Sustained sprints (Stage 4) and automations (Stages 5-6)
+// -------------------------------------------------------------
+function roleOverrides() {
+  try {
+    const row = getSetting('automation_roles');
+    const parsed = row && row.value ? JSON.parse(row.value) : {};
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch { return {}; }
+}
+
+// Every model any online node reports, so role tiers follow the real fleet.
+function fleetModels() {
+  const models = new Set();
+  for (const worker of fleet.roster()) {
+    for (const model of ((worker.capabilities || {}).models || [])) {
+      if (model) models.add(String(model));
+    }
+  }
+  return [...models];
+}
+
+// Tiers are ranked across the whole fleet, so a worker with a single model still
+// serves a tier (smallest fleet-wide = pace-maker, largest = orchestrator). Cached
+// briefly because dispatch asks this once per candidate.
+let fleetRoleCache = { key: '', at: 0, roles: new Map() };
+function fleetModelRoles() {
+  const models = fleetModels();
+  const key = models.join('|');
+  const stamp = Date.now();
+  if (fleetRoleCache.key !== key || stamp - fleetRoleCache.at > 1500) {
+    const roles = assignFleetRoles(models, roleOverrides());
+    fleetRoleCache = { key, at: stamp, roles: new Map(roles.map(entry => [entry.model, entry.role])) };
+  }
+  return fleetRoleCache.roles;
+}
+
+function roleForWorker(worker) {
+  const roles = fleetModelRoles();
+  const served = new Set(
+    (((worker && worker.capabilities) || {}).models || [])
+      .map(model => roles.get(String(model)))
+      .filter(Boolean),
+  );
+  return ['orchestrator', 'worker', 'pace-maker'].find(role => served.has(role)) || null;
+}
+
+// --- Sprint runner: the DSH harness, wired into Computera --------------------
+// Sprints are the only surface that runs dsh; chat and ad-hoc tasks keep their
+// own engines. `SPRINT_RUNNER=auto` uses the harness when it is installed and
+// falls back to the fleet on a machine that does not have it.
+const SPRINT_RUNNER = String(process.env.SPRINT_RUNNER || 'auto').toLowerCase();
+
+// Preview stability guardrail: an unattended 10-hour run must not take the node
+// down with it. The app's own health endpoint is checked before the run and every
+// 15s after that; repeated failures abort the run.
+const previewGuard = createPreviewGuard({
+  // Liveness, not engine health: /api/health probes Ollama and Kilo, which are
+  // busily answering the very run the guard is watching, so it can time out.
+  url: `http://127.0.0.1:${PORT}/api/ping`,
+  timeoutMs: 8000,
+  failuresToAbort: Number(process.env.PREVIEW_GUARD_FAILURES || 3),
+});
+
+const sprintRunners = createRunnerRegistry();
+sprintRunners.register(createDshRunner({
+  workdir: process.env.DSH_WORKDIR || __dirname,
+  previewGuard,
+}));
+sprintRunners.register(createOllamaRunner({
+  url: OLLAMA_URL,
+  model: process.env.SPRINT_OLLAMA_MODEL || process.env.FLEET_OLLAMA_MODEL || '',
+  timeoutMs: Number(process.env.SPRINT_OLLAMA_TIMEOUT_MS || 20 * 60 * 1000),
+}));
+sprintRunners.register(createFleetRunner({ dispatch: (taskId) => fleet.dispatch(taskId) }));
+
+function sprintRunnerInfo() {
+  const active = sprintRunners.resolve(SPRINT_RUNNER);
+  return {
+    preference: SPRINT_RUNNER,
+    active: active ? active.name : null,
+    runners: sprintRunners.describe(),
+  };
+}
+
+let liveFlush = { id: null, at: 0 };
+
+// A sprint step is a real child task, so its output survives in the task list as
+// an audit trail. Every runner event also goes into the sprint feed verbatim: the
+// feed is the window into a long run, not a summary of it.
+async function runSprintStep(step, sprint, context = {}) {
+  const prompt = buildStepPrompt(step, sprint, context);
+  const runner = sprintRunners.resolve(SPRINT_RUNNER);
+  if (!runner) return { ok: false, error: 'no sprint runner is configured' };
+
+  if (step.task_id) {
+    try {
+      const task = getTask(step.task_id);
+      updateTask(step.task_id, {
+        description: prompt,
+        status: 'in_progress',
+        blocked_reason: null,
+        assigned_worker: runner.name,
+        needs: task?.needs || 'any',
+      });
+    } catch (err) {
+      return { ok: false, error: 'could not prepare the step task: ' + err.message };
+    }
+  }
+
+  addSprintFeed(sprint.id, 'prompt', `${runner.name} · ${step.stage} (${step.role})`, {
+    detail: prompt,
+    runner: runner.name,
+  });
+
+  let live = '';
+  const onEvent = (event) => {
+    if (!event) return;
+    try {
+      addSprintFeed(sprint.id, event.kind || 'system', event.message || '', {
+        detail: event.detail || '',
+        runner: runner.name,
+      });
+    } catch { /* the run must not fail because its feed row did */ }
+    if ((event.kind === 'agent' || event.kind === 'result') && event.detail) {
+      const next = String(event.detail);
+      live = live && next.startsWith(live) ? next : (live ? `${live}\n${next}` : next);
+      if (step.task_id) {
+        const stamp = Date.now();
+        if (liveFlush.id !== step.id || stamp - liveFlush.at > 1500) {
+          liveFlush = { id: step.id, at: stamp };
+          try { updateTask(step.task_id, { result: live.slice(0, 200000), last_run_at: new Date().toISOString() }); } catch { /* best effort */ }
+        }
+      }
+    }
+  };
+
+  let result;
+  try {
+    result = await runner.run({ step, sprint, prompt, onEvent, signal: context.signal });
+  } catch (err) {
+    result = { ok: false, error: err.message };
+  }
+  if (context.signal?.aborted) return { ok: false, error: 'run interrupted' };
+
+  if (result && result.ok && String(result.text || '').trim()) {
+    if (step.task_id) {
+      try {
+        updateTask(step.task_id, {
+          status: 'review',
+          result: String(result.text),
+          blocked_reason: null,
+          last_run_at: new Date().toISOString(),
+        });
+      } catch { /* the step result below is authoritative */ }
+    }
+    addSprintFeed(sprint.id, 'result', `${step.stage} finished via ${runner.name}`, {
+      detail: String(result.text).slice(0, 20000),
+      runner: runner.name,
+    });
+    return { ok: true, text: String(result.text) };
+  }
+
+  const error = (result && result.error) || 'step produced no output';
+  if (step.task_id) {
+    try { updateTask(step.task_id, { status: 'todo', blocked_reason: error, last_run_at: new Date().toISOString() }); } catch { /* best effort */ }
+  }
+  return { ok: false, error };
+}
+
+const sprints = createSprints({
+  store: {
+    createSprint, getSprint, listSprints, updateSprint,
+    addSprintStep, listSprintSteps, getSprintStep, updateSprintStep, nextPendingStep,
+    addSprintFeed, listSprintFeed, resetInterruptedSprints,
+    createTask, getTask, updateTask,
+  },
+  runStep: runSprintStep,
+  maxParallel: Math.max(1, Math.min(Number(process.env.SPRINT_PARALLEL || 3) || 3, 4)),
+  // A queued task that hangs must not hold the rest of the queue.
+  defaultStepTimeoutMs: Number(process.env.SPRINT_STEP_TIMEOUT_MS || 20 * 60 * 1000),
+});
+
+// Sprint control changes shared state, so holding today's public link is not enough.
+function requireFleetAction(req, res, next) {
+  if (hasFleetToken(req) || basicAuthOk(req)) return next();
+  if (isLoopbackHost(req)) return next();
+  return res.status(403).json({ error: 'Sprint control requires the fleet token or local access' });
+}
+
+app.get('/api/automations/roles', fleetRateLimit, requireFleetRead, (req, res) => {
+  const models = fleetModels();
+  const overrides = roleOverrides();
+  res.json({
+    models,
+    overrides,
+    roles: assignFleetRoles(models, overrides),
+    roles_available: ROLES,
+    workers: fleet.roster().map((worker) => {
+      const workerRoles = assignFleetRoles(models, overrides)
+        .filter(entry => ((worker.capabilities || {}).models || []).includes(entry.model));
+      return {
+        id: worker.id,
+        name: worker.name,
+        status: worker.status,
+        age_ms: worker.age_ms,
+        is_self: worker.id === SELF_ID,
+        models: (worker.capabilities || {}).models || [],
+        roles: [...new Set(workerRoles.map(entry => entry.role))],
+        load: countActiveByWorker()[worker.id] || 0,
+      };
+    }),
+    parallel: Math.max(1, Math.min(Number(process.env.SPRINT_PARALLEL || 3) || 3, 4)),
+    templates: STAGE_TEMPLATES,
+    runner: sprintRunnerInfo(),
+  });
+});
+
+app.put('/api/automations/roles', fleetRateLimit, requireFleetAction, (req, res) => {
+  const input = (req.body && req.body.overrides) || {};
+  const clean = {};
+  for (const [model, role] of Object.entries(input)) {
+    if (!model || !ROLES.includes(role)) continue;
+    clean[String(model).slice(0, 120)] = role;
+  }
+  setSetting('automation_roles', JSON.stringify(clean));
+  const models = fleetModels();
+  res.json({ overrides: clean, roles: assignFleetRoles(models, clean) });
+});
+
+app.get('/api/sprints', fleetRateLimit, requireFleetRead, (req, res) => {
+  const all = listSprints(Number(req.query.limit) || 20);
+  res.json({
+    sprints: all,
+    active: all.filter(s => s.status === 'running' || s.status === 'review' || s.status === 'paused'),
+  });
+});
+
+app.post('/api/sprints', fleetRateLimit, requireFleetAction, (req, res) => {
+  try {
+    const body = req.body || {};
+    const ids = Array.isArray(body.taskIds) ? body.taskIds.map(String).filter(Boolean) : null;
+    const tasks = ids
+      ? ids.map(getTask).filter(Boolean)
+      : (body.goalOnly ? [] : listTasks({}).filter(t => t.status === 'todo' || t.status === 'in_progress'));
+    // A queue runs the selected tasks themselves, one after another: it creates no
+    // child tasks and never touches a due date, so calendar and tasks stay as set.
+    const sequential = body.sequential === true || body.template === 'queue';
+    const sprint = sprints.create({
+      goal: body.goal,
+      tasks,
+      template: body.template || (sequential ? 'queue' : undefined),
+      stages: body.stages || (sequential ? ['execute'] : undefined),
+      durationHours: body.durationHours,
+      sequential,
+      stepTimeoutMs: Number(body.stepTimeoutMinutes) > 0 ? Number(body.stepTimeoutMinutes) * 60000 : undefined,
+      createChildTasks: !sequential,
+      models: fleetModels(),
+      overrides: roleOverrides(),
+    });
+    res.status(201).json(sprints.status(sprint.id));
+  } catch (err) { res.status(err.status || 400).json({ error: err.message }); }
+});
+
+app.get('/api/sprints/:id', fleetRateLimit, requireFleetRead, (req, res) => {
+  try {
+    const state = sprints.status(req.params.id);
+    res.json({
+      ...state,
+      tasks: state.steps.map(s => s.task_id).filter(Boolean).map(getTask).filter(Boolean),
+    });
+  } catch (err) { res.status(err.status || 404).json({ error: err.message }); }
+});
+
+// Start the next queued task now instead of waiting for the 5s tick.
+function kickSprint() {
+  sprints.tick().catch(err => console.warn('Sprint kick failed:', err.message));
+}
+
+for (const action of ['start', 'resume', 'pause', 'stop']) {
+  app.post('/api/sprints/:id/' + action, fleetRateLimit, requireFleetAction, (req, res) => {
+    try {
+      const sprint = sprints[action](req.params.id);
+      if (action === 'start' || action === 'resume') kickSprint();
+      res.json({ sprint });
+    } catch (err) { res.status(err.status || 400).json({ error: err.message }); }
+  });
+}
+
+app.get('/api/sprints/:id/stream', fleetRateLimit, (req, res) => {
+  const supplied = String(req.query.t || '');
+  if (supplied && sameSecret(supplied, activeLinkToken)) req.fleetLinkOk = true;
+  if (!FLEET_TOKEN || !hasFleetToken(req) && !isLoopbackHost(req) && !req.fleetLinkOk) {
+    return res.status(401).json({ error: 'Fleet token required' });
+  }
+  const sprint = getSprint(req.params.id);
+  if (!sprint) return res.status(404).json({ error: 'sprint not found' });
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+  let last = '';
+  const timer = setInterval(() => {
+    try {
+      const s = getSprint(req.params.id);
+      if (!s) { res.write('event: close\ndata: {}\n\n'); clearInterval(timer); res.end(); return; }
+      // getSprint() returns the sprint row; its stages live in their own table.
+      const stepsWithRuns = listSprintSteps(s.id).map(x => {
+        const stepTask = x.task_id ? getTask(x.task_id) : null;
+        const step = {
+          id: x.id,
+          stage: x.stage,
+          status: x.status,
+          output: x.output || (stepTask ? stepTask.result : null),
+          error: x.error,
+        };
+        // Include live Kilo run text for steps that are still running.
+        if (x.status === 'running' && x.task_id) {
+          try {
+            const task = getTask(x.task_id);
+            if (task?.kilo_run_id) {
+              const run = kiloRuns.get(task.kilo_run_id);
+              if (run) {
+                step.kilo_run_id = run.id;
+                step.kilo_text = run.text;
+                step.kilo_status = run.status;
+                step.kilo_error = run.error || null;
+              }
+            }
+          } catch { /* best effort */ }
+        }
+        return step;
+      });
+      const snap = JSON.stringify({ status: s.status, steps: stepsWithRuns });
+      if (snap !== last) { last = snap; res.write(`data: ${snap}\n\n`); }
+      if (s.status === 'done' || s.status === 'stopped' || s.status === 'cancelled') { res.write('event: close\ndata: {}\n\n'); clearInterval(timer); res.end(); }
+    } catch (err) { res.write(`event: error\ndata: ${JSON.stringify({ error: err.message })}\n\n`); }
+  }, 1500);
+  req.on('close', () => clearInterval(timer));
+});
+
+app.get('/api/sprints/:id/feed', fleetRateLimit, requireFleetRead, (req, res) => {
+  try {
+    const sprint = getSprint(req.params.id);
+    if (!sprint) return res.status(404).json({ error: 'sprint not found' });
+    res.json({ feed: listSprintFeed({
+      sprintId: sprint.id,
+      kind: req.query.kind,
+      limit: req.query.limit || 500,
+      after: req.query.after,
+    }) });
+  } catch (err) { res.status(400).json({ error: err.message }); }
+});
+
+app.post('/api/sprints/:id/steps/:stepId/approve', fleetRateLimit, requireFleetAction, (req, res) => {
+  try {
+    const body = req.body || {};
+    const sprint = sprints.approve(req.params.id, req.params.stepId, {
+      approve: body.approve !== false,
+      note: body.note,
+    });
+    res.json({ sprint });
+  } catch (err) { res.status(err.status || 400).json({ error: err.message }); }
+});
+
+app.post('/api/sprints/:id/steps/:stepId/retry', fleetRateLimit, requireFleetAction, (req, res) => {
+  try {
+    const sprint = sprints.retry(req.params.id, req.params.stepId);
+    kickSprint();
+    res.json({ sprint });
+  } catch (err) { res.status(err.status || 400).json({ error: err.message }); }
+});
+
+// Drop a queued or failed task and move straight on to the next one.
+app.post('/api/sprints/:id/steps/:stepId/skip', fleetRateLimit, requireFleetAction, (req, res) => {
+  try {
+    const sprint = sprints.skip(req.params.id, req.params.stepId);
+    kickSprint();
+    res.json({ sprint });
+  } catch (err) { res.status(err.status || 400).json({ error: err.message }); }
 });
 
 // Persisted node/exposure state plus live counts, so a restart keeps the same picture.
@@ -1435,7 +2236,32 @@ app.get('/api/calendar', fleetRateLimit, (req, res) => {
 app.get('/today', (req, res) => {
   if (ROLE === 'worker' && MASTER_URL) return res.redirect(302, `${MASTER_URL}/today`);
   const info = fleet.today();
-  res.redirect(302, info.link || '/');
+  res.redirect(302, info.link || '/dashboard');
+});
+
+// Worker onboarding: serves a bootstrap script that writes .env and starts npm start.
+// Token must match FLEET_TOKEN (or today's link token) to prevent open enrollment.
+app.get('/join/:token', (req, res) => {
+  const supplied = String(req.params.token || '');
+  const ok = (FLEET_TOKEN && sameSecret(supplied, FLEET_TOKEN)) || sameSecret(supplied, activeLinkToken);
+  if (!ok) return res.status(401).type('text/plain').send('invalid or expired token');
+  const master = PUBLIC_URL || `http://localhost:${PORT}`;
+  const script = `#!/usr/bin/env bash
+set -e
+MASTER_URL="${master}"
+FLEET_TOKEN="${supplied}"
+cat > .env <<EOF
+NODE_ROLE=worker
+MASTER_URL=\${MASTER_URL}
+FLEET_TOKEN=\${FLEET_TOKEN}
+KILO_URL=http://127.0.0.1:7777
+OLLAMA_URL=http://127.0.0.1:11434
+# Set PUBLIC_URL to a reachable address (tunnel or LAN IP) before starting,
+# otherwise this worker registers as relay_only and will not receive tasks.
+EOF
+echo "Wrote .env. Set PUBLIC_URL, then run: npm install && npm start"
+`;
+  res.type('text/plain').send(script);
 });
 
 app.use((req, res) => res.status(404).json({ error: 'Not found' }));
@@ -1444,10 +2270,40 @@ app.use((req, res) => res.status(404).json({ error: 'Not found' }));
 // Fleet boot
 // -------------------------------------------------------------
 fleet.registerSelf();
+try { fleet.today(); } catch (e) { /* init link token */ }
 probeCapabilities({ ollamaUrl: OLLAMA_URL, kiloUrl: KILO_URL })
   .then((caps) => {
     fleet.setCapabilities(caps);
-    fleet.registerSelf();
+// Auto-tunnel: if no PUBLIC_URL, spawn cloudflared and adopt its URL.
+const CLOUDFLARED = process.env.CLOUDFLARED_BIN || 'C:\\Users\\molel\\tools\\cloudflared.exe';
+if (ROLE === 'worker' && !PUBLIC_URL) {
+  (async () => {
+    try {
+      const { spawn } = await import('child_process');
+      // Keep the tunnel hostname in the Host header: the public gate tells a
+      // tunnel visitor apart from a local one by exactly that header, so forcing
+      // localhost here would leave a PUBLIC_MODE worker open to the internet.
+      const cf = spawn(CLOUDFLARED, ['tunnel', '--url', `http://localhost:${PORT}`], { stdio: ['ignore', 'pipe', 'pipe'] });
+      const capture = (chunk) => {
+        const m = String(chunk).match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/);
+        if (m && !PUBLIC_URL) {
+          PUBLIC_URL = m[0];
+          SELF_URL = PUBLIC_URL;
+          console.log('Auto-tunnel URL:', PUBLIC_URL);
+          try { fleet.registerSelf(); } catch {}
+        }
+      };
+      cf.stdout.on('data', capture);
+      cf.stderr.on('data', capture);
+      cf.on('exit', (code) => console.warn('cloudflared exited:', code));
+      console.log('Auto-tunnel starting...');
+    } catch (err) {
+      console.warn('Auto-tunnel failed to start:', err.message);
+    }
+  })();
+}
+
+fleet.registerSelf();
     const label = [caps.kilo ? 'kilo' : null, caps.ollama ? `ollama (${caps.models.length} models)` : null]
       .filter(Boolean).join(' + ') || 'no local engines';
     console.log(`Fleet ${ROLE} as ${SELF_ID}: ${label}`);
@@ -1459,13 +2315,16 @@ if (ROLE === 'master') {
     try { fleet.expireStale(); } catch (err) { console.warn('Rotation check failed:', err.message); }
   }, 30000);
   rotateTimer.unref?.();
-  const probeTimer = setInterval(() => {
-    probeCapabilities({ ollamaUrl: OLLAMA_URL, kiloUrl: KILO_URL })
-      .then((caps) => fleet.setCapabilities(caps))
-      .catch(() => {});
-  }, 60000);
-  probeTimer.unref?.();
+
+  // Sprint loop: one step per sprint per tick, resumed from the SQLite checkpoint
+  // after a restart. Never blocks the HTTP server.
+  try { sprints.resetInterrupted(); } catch (err) { console.warn('Sprint recovery failed:', err.message); }
+  const sprintTimer = setInterval(() => {
+    sprints.tick().catch(err => console.warn('Sprint tick failed:', err.message));
+  }, 5000);
+  sprintTimer.unref?.();
 } else if (MASTER_URL) {
+  if (!PUBLIC_URL) console.warn('Fleet worker has no PUBLIC_URL: registering as relay_only (not dispatchable). Set PUBLIC_URL to a reachable address.');
   startWorkerHeartbeat({
     masterUrl: MASTER_URL,
     token: FLEET_TOKEN,
@@ -1474,7 +2333,7 @@ if (ROLE === 'master') {
       id: SELF_ID,
       name: SELF_NAME,
       base_url: SELF_URL,
-      capabilities: { ...fleet.getCapabilities(), public_url: PUBLIC_URL },
+      capabilities: { ...fleet.getCapabilities(), public_url: PUBLIC_URL, relay_only: !PUBLIC_URL },
       max_concurrency: Number(process.env.MAX_CONCURRENCY || 1),
     }),
     onToday: (today) => { activeLinkToken = today?.is_host ? today.link_token : null; },
@@ -1484,6 +2343,26 @@ if (ROLE === 'master') {
 } else {
   console.warn('NODE_ROLE=worker without MASTER_URL: running standalone');
 }
+
+// Every role re-probes its own engines: a Kilo/Ollama that starts (or finishes
+// installing a model) after boot must become dispatchable without a restart.
+const capabilityProbeTimer = setInterval(() => {
+  probeCapabilities({ ollamaUrl: OLLAMA_URL, kiloUrl: KILO_URL })
+    .then((caps) => {
+      const before = fleet.getCapabilities();
+      const changed = before.kilo !== caps.kilo
+        || before.ollama !== caps.ollama
+        || (before.models || []).length !== (caps.models || []).length;
+      fleet.setCapabilities(caps);
+      if (changed) {
+        const label = [caps.kilo ? 'kilo' : null, caps.ollama ? `ollama (${caps.models.length} models)` : null]
+          .filter(Boolean).join(' + ') || 'no local engines';
+        console.log(`Capabilities now: ${label}`);
+      }
+    })
+    .catch(() => {});
+}, 60000);
+capabilityProbeTimer.unref?.();
 
 // -------------------------------------------------------------
 // Persisted state
@@ -1511,8 +2390,8 @@ async function ensureKilo() {
     if (r.ok) return;
   } catch {}
   try {
-    const exe = process.env.KILO_EXE || 'kilo';
-    spawn(exe, ['serve', '--port', '7777', '--hostname', '127.0.0.1'], { detached: true, stdio: 'ignore' }).unref();
+const exe = process.env.KILO_EXE || 'kilo';
+    spawn(exe, ['serve', '--port', '7777', '--hostname', '127.0.0.1'], { detached: true, stdio: 'ignore', shell: true }).unref();
     console.log('Kilo: started kilo serve');
   } catch (err) {
     console.warn('Kilo: could not start kilo serve:', err.message);
@@ -1528,6 +2407,13 @@ kiloRuns.restore()
   .catch((err) => console.warn('Kilo run restore failed:', err.message));
 
 const server = createServer(app);
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') {
+    console.error(`Port ${PORT} is already in use. Another Computera instance is probably running; stop it or set PORT.`);
+    process.exit(1);
+  }
+  console.error('HTTP server error:', err.message);
+});
 server.listen(PORT, '0.0.0.0', () => {
   const { port } = server.address();
   console.log(`Web app running on http://0.0.0.0:${port}`);

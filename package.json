@@ -7,6 +7,7 @@
     "dev": "node server.js",
     "start": "node server.js",
     "consult": "node consult-server.js",
+    "tunnel": "node scripts/tunnel.mjs",
     "pm2:start": "pm2 start ecosystem.config.cjs",
     "pm2:stop": "pm2 stop ecosystem.config.cjs",
     "pm2:restart": "pm2 restart ecosystem.config.cjs",
@@ -15,7 +16,9 @@
     "pm2:delete": "pm2 delete ecosystem.config.cjs"
   },
   "dependencies": {
+    "@deepseek-ai/dsh": "^0.2.2-rc.5",
     "cors": "^2.8.5",
+    "exa-js": "2.29.0",
     "express": "^4.19.2",
     "fs-extra": "^11.2.0",
     "mammoth": "^1.13.0",
