@@ -14,6 +14,7 @@ import { createSprintsRoutes } from './routes/sprints.js';
 import { createProxyRoutes } from './routes/proxy.js';
 import { createFsRoutes } from './routes/fs.js';
 import { createGithubRoutes } from './routes/github.js';
+import { createChatRoutes } from './routes/chat.js';
 import { createHealthRoutes } from './routes/health.js';
 import * as store from './tasks-db.js';
 
@@ -30,11 +31,15 @@ app.use(express.urlencoded({ extended: true, limit: '100mb' }));
 app.use('/api/github/webhook', express.raw({ type: 'application/json' }));
 
 // Initialize services
-const storage = new StorageService();
-const fleet = new FleetService(store);
-const engines = new EnginesService();
-const sprints = new SprintsService(store, fleet.getFleet());
-const github = new GitHubService(fleet.getFleet());
+  const storage = new StorageService();
+  // Expose the shared DB connection so services that lazy-import tasks-db can
+  // reach the same single writer (the master is the only writer to app.db).
+  globalThis.__computeraDb = storage.getDb();
+  const fleet = new FleetService(store);
+  const engines = new EnginesService();
+  const sprints = new SprintsService(store, fleet.getFleet());
+  const github = new GitHubService(fleet.getFleet());
+  globalThis.__computeraGithub = github;
 
 // Wire github service with store access
 github.storeGetTaskByGitHub = (owner, repo, issueNumber) => {
@@ -50,10 +55,12 @@ app.use('/api/tasks', createTasksRoutes());
 app.use('/api/sprints', createSprintsRoutes(sprints.getSprints()));
 app.use('/api/fs', createFsRoutes());
 app.use('/api/github', createGithubRoutes(github));
+app.use('/api', createChatRoutes());
 app.use('/api', createHealthRoutes({ fleet, storage, engines, github }));
 
-// Static files
-app.use(express.static(paths.root + '/public'));
+// Static files (extensionless URLs like /dashboard resolve to .html)
+app.use(express.static(paths.root + '/public', { extensions: ['html'] }));
+app.get('/', (req, res) => res.redirect('/dashboard'));
 
 // 404
 app.use((req, res) => res.status(404).json({ error: 'Not found' }));

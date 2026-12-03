@@ -13,10 +13,12 @@ export const STAGE_TEMPLATES = {
   generic: ['research', 'draft', 'review', 'polish'],
   // One stage, one task: the queue mode used for bulk sequential execution.
   queue: ['execute'],
-  code: ['research', 'draft', 'review', 'polish'],
+  code: ['research', 'draft', 'review', 'pr-create', 'pr-merge', 'polish'],
   docs: ['research', 'outline', 'draft', 'polish'],
   marketing: ['research', 'outline', 'draft', 'polish'],
   research: ['research', 'outline', 'draft', 'review'],
+  // GitHub-centric pipeline: review a PR, merge it, then polish the result.
+  'github-pr': ['research', 'draft', 'pr-review', 'pr-create', 'pr-merge', 'polish'],
 };
 
 export const STAGE_ROLE = {
@@ -25,6 +27,9 @@ export const STAGE_ROLE = {
   outline: 'worker',
   draft: 'worker',
   review: 'orchestrator',
+  'pr-review': 'orchestrator',
+  'pr-create': 'pace-maker',
+  'pr-merge': 'orchestrator',
   polish: 'worker',
 };
 
@@ -34,6 +39,9 @@ export const STAGE_INSTRUCTIONS = {
   outline: 'Propose a concrete structure or plan for the deliverable. List the sections or steps in order.',
   draft: 'Write the first complete draft of the deliverable. It must be usable as-is, not a sketch.',
   review: 'Review the work so far against the sprint goal. Say what is weak, then rewrite the weak parts into one stronger version. Do not produce parallel variants.',
+  'pr-review': 'Review the pull request as a senior engineer. Check the diff for correctness, style, security and test coverage. Approve or request changes with specific, actionable comments. Do not merge.',
+  'pr-create': 'Create a pull request with the sprint changes. Use `gh pr create --fill --base main`. Report the PR URL and number. If a PR already exists for this branch, update its description instead.',
+  'pr-merge': 'Merge the pull request after review passes. Use `gh pr merge --auto --squash`. Leave a comment summarising what was merged and any follow-ups. Report the merge commit SHA.',
   polish: 'Produce the final improved version. Fix quality, clarity, style and consistency. Reply with the finished work product only.',
 };
 
@@ -43,6 +51,9 @@ const PACE_LINES = {
   outline: ['sketched a plan for', 'laid out the structure of'],
   draft: ['is drafting', 'is writing the first pass of'],
   review: ['is reviewing', 'is tightening'],
+  'pr-review': ['is reviewing PR', 'is checking the diff of'],
+  'pr-create': ['is opening a PR for', 'is creating a pull request for'],
+  'pr-merge': ['is merging', 'is landing'],
   polish: ['is polishing', 'is finishing'],
 };
 
@@ -87,6 +98,7 @@ export function roleForModel(model, { models = [], overrides = {} } = {}) {
 // Which stage template fits a task, from its agent, tags and title.
 export function templateForTask(task = {}) {
   const hay = [task.agent, (task.tags || []).join(' '), task.title].join(' ').toLowerCase();
+  if (/pr|pull request|merge|github/.test(hay) && /code|dev|bug|refactor|test|api|deploy/.test(hay)) return 'github-pr';
   if (/code|dev|bug|refactor|test|api|deploy/.test(hay)) return 'code';
   if (/market|newsletter|campaign|copy|social|launch|seo|brand/.test(hay)) return 'marketing';
   if (/research|analy|report|study|survey|competitor/.test(hay)) return 'research';

@@ -597,6 +597,153 @@ export function createFleetRunner({ dispatch, name = 'fleet' } = {}) {
   };
 }
 
+// GitHub CLI runner: executes a sprint step by invoking `gh` as a subprocess.
+// Used for the pr-create, pr-merge and pr-review stages. The prompt is passed
+// on stdin (so long prompts never hit the command-line length limit), and the
+// gh output is streamed as agent events. A per-repo token can be supplied via
+// the step's github_owner/github_repo, resolved from the encrypted store.
+export function createGhRunner(options = {}) {
+  const {
+    timeoutMs = Number(process.env.GH_STEP_TIMEOUT_MS || 30 * 60 * 1000),
+    env = process.env,
+    log = console,
+    spawnImpl = spawn,
+    resolveToken = null, // (owner, repo) => token
+  } = options;
+
+  let availability = null;
+
+  function available() {
+    if (availability !== null) return availability.ok;
+    try {
+      const probe = spawnSync('gh', ['--version'], { timeout: 10000, windowsHide: true, stdio: 'ignore' });
+      availability = { ok: probe && probe.status === 0 };
+      if (!availability.ok) availability.reason = '`gh` is not on PATH';
+    } catch (err) {
+      availability = { ok: false, reason: err.message };
+    }
+    if (!availability.ok && log?.warn) {
+      log.warn(`gh runner unavailable: ${availability.reason}. Install the GitHub CLI and run \`gh auth login\`.`);
+    }
+    return availability.ok;
+  }
+
+  function describe() {
+    return `gh · ${available() ? 'authenticated' : 'unavailable'}`;
+  }
+
+  async function run({ prompt, onEvent, signal, step } = {}) {
+    const emit = (event) => {
+      try { onEvent?.(event); } catch { /* feed is best effort */ }
+    };
+
+    if (!available()) {
+      return { ok: false, engine: 'gh', error: availability.reason || 'gh not available' };
+    }
+
+    // Resolve a per-repo token if the step carries GitHub coordinates.
+    const owner = step?.github_owner || step?.owner || '';
+    const repo = step?.github_repo || step?.repo || '';
+    const childEnv = { ...env };
+    if (owner && repo && typeof resolveToken === 'function') {
+      const token = resolveToken(owner, repo);
+      if (token) {
+        childEnv.GH_TOKEN = token;
+        childEnv.GITHUB_TOKEN = token;
+      }
+    }
+
+    emit({ kind: 'runner', message: describe(), detail: `step ${step?.stage || '?'} · role ${step?.role || '?'}` });
+
+    const startedMs = Date.now();
+    const args = ['--repo', `${owner}/${repo}`.replace(/^\/+/, '')];
+    // The actual gh subcommand comes from the step's stage instruction. For
+    // pr-create/pr-merge we parse the gh command out of the prompt; otherwise
+    // we run `gh api` with the prompt as a comment body (a safe default).
+    const stage = String(step?.stage || '');
+    let subcommand;
+    if (stage === 'pr-create') subcommand = ['pr', 'create', '--fill', '--base', 'main'];
+    else if (stage === 'pr-merge') subcommand = ['pr', 'merge', '--auto', '--squash'];
+    else if (stage === 'pr-review') subcommand = ['pr', 'review', '--comment'];
+    else subcommand = ['api', 'user'];
+
+    const fullArgs = [...subcommand, ...args];
+
+    return await new Promise((resolve) => {
+      let text = '';
+      let stderr = '';
+      let settled = false;
+      let child;
+      try {
+        child = spawnImpl('gh', fullArgs, {
+          env: childEnv,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+          shell: process.platform === 'win32',
+        });
+      } catch (err) {
+        return resolve({ ok: false, engine: 'gh', error: `could not start gh: ${err.message}` });
+      }
+
+      const finish = (outcome) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener?.('abort', onAbort);
+        resolve({ ...outcome, engine: 'gh', exitCode: child.exitCode, ms: Date.now() - startedMs });
+      };
+
+      const timer = setTimeout(() => {
+        emit({ kind: 'error', message: `gh step exceeded ${Math.round(timeoutMs / 60000)} min` });
+        try { child.kill('SIGTERM'); } catch { /* already gone */ }
+        finish({ ok: false, error: `step timed out after ${Math.round(timeoutMs / 1000)}s` });
+      }, Math.max(1000, timeoutMs));
+
+      const onAbort = () => {
+        emit({ kind: 'error', message: 'stopping gh: operator paused or stopped the sprint' });
+        try { child.kill('SIGTERM'); } catch { /* already gone */ }
+      };
+      signal?.addEventListener?.('abort', onAbort, { once: true });
+
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (chunk) => {
+        text += chunk;
+        emit({ kind: 'agent', message: chunk.slice(-180), detail: text.slice(-12000) });
+      });
+      child.stderr.setEncoding('utf8');
+      child.stderr.on('data', (chunk) => {
+        stderr += chunk;
+        if (stderr.length > 20000) stderr = stderr.slice(-20000);
+      });
+      child.on('error', (err) => finish({ ok: false, error: `gh process error: ${err.message}` }));
+      child.on('close', (code) => {
+        if (settled) return;
+        if (code === 0) {
+          finish({ ok: true, text: text.trim() || '(no output)' });
+        } else {
+          finish({ ok: false, text: text.trim(), error: stderr.trim() || `gh exited ${code}` });
+        }
+      });
+
+      // The prompt goes in on stdin (gh reads the body from stdin for some
+      // commands); for commands that do not read stdin it is ignored safely.
+      try {
+        child.stdin.write(String(prompt || ''));
+        child.stdin.end();
+      } catch { /* the child may already be gone */ }
+    });
+  }
+
+  return {
+    name: 'gh',
+    kind: 'harness',
+    loopbackOnly: false,
+    available,
+    describe,
+    run,
+  };
+}
+
 export function createRunnerRegistry({ log = console } = {}) {
   const runners = new Map();
   return {
@@ -623,7 +770,7 @@ export function createRunnerRegistry({ log = console } = {}) {
     },
     // Resolve by preference, then by order, and never fail silently: the last
     // entry in the order is the one that has to accept the step.
-    resolve(preferred = 'auto', order = ['dsh', 'fleet']) {
+    resolve(preferred = 'auto', order = ['dsh', 'gh', 'fleet']) {
       const wanted = String(preferred || 'auto').toLowerCase();
       if (wanted !== 'auto') {
         const runner = runners.get(wanted);

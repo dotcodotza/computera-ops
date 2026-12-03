@@ -30,7 +30,9 @@
       try {
         const healthRes = await fetch('/api/health'); const healthData = await healthRes.json();
         const badge = document.getElementById('ollama-status'); const text = document.getElementById('ollama-status-text');
-        if (healthData.ollamaStatus === 'online') { badge.classList.remove('offline'); text.textContent = 'Ollama Online'; }
+        const eng = healthData.engines || {};
+        const ollamaOn = typeof eng.ollama === 'boolean' ? eng.ollama : healthData.ollamaStatus === 'online';
+        if (ollamaOn) { badge.classList.remove('offline'); text.textContent = 'Ollama Online'; }
         else { badge.classList.add('offline'); text.textContent = 'Ollama Offline'; }
         if (healthData.workspace) { document.getElementById('settings-workspace-path').value = healthData.workspace; document.getElementById('workspace-subtext').textContent = healthData.workspace; }
         const modelsRes = await fetch('/api/models');
@@ -54,9 +56,11 @@
         targets.forEach(t => t.add(new Option('qwen2.5-coder:1.5b', 'qwen2.5-coder:1.5b')));
       } else {
         availableModels.forEach(m => {
+          const name = typeof m === 'string' ? m : (m && m.name) || '';
+          if (!name) return;
           targets.forEach(t => {
-            const o = new Option(m.name, m.name);
-            if (m.name === activeModel) o.selected = true;
+            const o = new Option(name, name);
+            if (name === activeModel) o.selected = true;
             t.add(o);
           });
         });
@@ -84,16 +88,32 @@
     // ---------- Kilo Health & Sessions ----------
     async function checkKiloHealth() {
       try {
-        const res = await fetch('/api/kilo/health');
-        const data = await res.json();
+        // Prefer the unified /api/health (present in the modular server); fall
+        // back to the legacy /api/kilo/health endpoint if it exists.
+        let kiloOn = false;
+        let reachable = false;
+        try {
+          const h = await fetch('/api/health').then(r => r.json());
+          const eng = h.engines || {};
+          kiloOn = typeof eng.kilo === 'boolean' ? eng.kilo : h.kiloStatus === 'online';
+          reachable = true;
+        } catch {
+          const res = await fetch('/api/kilo/health');
+          const data = await res.json();
+          kiloOn = data.kiloStatus === 'online' || data.healthy === true;
+          reachable = true;
+        }
         const badge = document.getElementById('kilo-status');
         const text = document.getElementById('kilo-status-text');
-        if (data.kiloStatus === 'online' || data.healthy === true) {
+        if (kiloOn) {
           badge.classList.remove('offline');
           text.textContent = 'Kilo Online';
-        } else {
+        } else if (reachable) {
           badge.classList.add('offline');
           text.textContent = 'Kilo Offline';
+        } else {
+          badge.classList.add('offline');
+          text.textContent = 'Kilo Unreachable';
         }
       } catch (err) {
         document.getElementById('kilo-status').classList.add('offline');

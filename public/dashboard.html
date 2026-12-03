@@ -441,6 +441,7 @@
     <button class="rail-btn" data-view="tasks" title="Tasks"><span class="ico">✅</span>Tasks</button>
     <button class="rail-btn" data-view="fleet" title="Fleet"><span class="ico">🧭</span>Fleet</button>
     <button class="rail-btn" data-view="automations" title="Sprints"><span class="ico">🎛️</span>Sprints</button>
+    <button class="rail-btn" data-view="github" title="GitHub"><span class="ico"><svg viewBox="0 0 16 16" width="17" height="17" fill="currentColor" aria-hidden="true" style="vertical-align:-3px"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z"></path></svg></span>GitHub</button>
     <div class="rail-spacer"></div>
     <div class="rail-divider"></div>
     <a class="rail-btn" href="/chat" title="Open chat"><span class="ico">💬</span>Chat</a>
@@ -614,6 +615,112 @@
           </div>
         </div>
       </section>
+
+      <section class="view" id="view-github">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <div><h2>PR Tracker</h2><p id="gh-pr-sub">Open pull requests across configured repos</p></div>
+              <button class="btn sm ghost" onclick="refreshGitHub()">Refresh</button>
+            </div>
+            <div id="gh-pr-list" class="pool"></div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <div><h2>Stats</h2><p id="gh-stats-sub">—</p></div>
+            </div>
+            <div id="gh-stats" class="stats-inline"></div>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <div><h2>Create Issue</h2><p>Open a GitHub issue directly from the dashboard</p></div>
+            </div>
+            <div class="gh-form">
+              <div class="field-row">
+                <div><label>Owner</label><input id="gh-issue-owner" placeholder="acme"></div>
+                <div><label>Repo</label><input id="gh-issue-repo" placeholder="frontend"></div>
+              </div>
+              <input id="gh-issue-title" placeholder="Issue title">
+              <textarea id="gh-issue-body" rows="4" placeholder="Description (optional)"></textarea>
+              <div class="field-row">
+                <div><label>Labels</label><input id="gh-issue-labels" placeholder="bug, priority:high"></div>
+                <div><label>Assignees</label><input id="gh-issue-assignees" placeholder="username"></div>
+              </div>
+              <button class="btn primary" onclick="createGitHubIssue()">Create Issue</button>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <div><h2>Manage Repos</h2><p>Per-repo tokens (encrypted, never leave master)</p></div>
+            </div>
+            <div class="gh-form">
+              <div class="field-row">
+                <div><label>Owner</label><input id="gh-repo-owner" placeholder="acme"></div>
+                <div><label>Name</label><input id="gh-repo-name" placeholder="frontend"></div>
+              </div>
+              <input id="gh-repo-token" type="password" placeholder="ghp_… (encrypted at rest)">
+              <div class="field-row">
+                <div><label>Default branch</label><input id="gh-repo-branch" value="main"></div>
+                <div><label>Permissions</label><input id="gh-repo-perms" value="issues,prs"></div>
+              </div>
+              <button class="btn primary" onclick="addGitHubRepo()">Add Repo</button>
+              <div id="gh-repo-list" class="pool" style="margin-top:14px"></div>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <div><h2>Sprint → PR</h2><p>One-click create a PR from a sprint and post the result as a comment</p></div>
+          </div>
+          <div class="gh-form">
+            <div class="field-row">
+              <div><label>Sprint ID</label><input id="gh-sprint-id" placeholder="sprint UUID"></div>
+              <div><label>Owner</label><input id="gh-pr-owner" placeholder="acme"></div>
+              <div><label>Repo</label><input id="gh-pr-repo" placeholder="frontend"></div>
+            </div>
+            <div class="field-row">
+              <div><label>Head branch</label><input id="gh-pr-head" placeholder="feature/sprint-xyz"></div>
+              <div><label>Base branch</label><input id="gh-pr-base" value="main"></div>
+            </div>
+            <input id="gh-pr-title" placeholder="PR title (optional)">
+            <button class="btn primary" onclick="createSprintPR()">Create PR from Sprint</button>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <div><h2>Workflow Dispatch</h2><p>Trigger CI/CD from sprint completion</p></div>
+            </div>
+            <div class="gh-form">
+              <div class="field-row">
+                <div><label>Owner</label><input id="gh-wf-owner" placeholder="acme"></div>
+                <div><label>Repo</label><input id="gh-wf-repo" placeholder="frontend"></div>
+              </div>
+              <input id="gh-wf-name" placeholder="workflow.yml or name">
+              <input id="gh-wf-ref" placeholder="ref (branch/tag, optional)">
+              <button class="btn primary" onclick="dispatchWorkflow()">Run Workflow</button>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <div><h2>Release</h2><p>Create a release with notes generated from a sprint</p></div>
+            </div>
+            <div class="gh-form">
+              <div class="field-row">
+                <div><label>Owner</label><input id="gh-rel-owner" placeholder="acme"></div>
+                <div><label>Repo</label><input id="gh-rel-repo" placeholder="frontend"></div>
+              </div>
+              <div class="field-row">
+                <div><label>Tag</label><input id="gh-rel-tag" placeholder="v1.2.3"></div>
+                <div><label>Sprint ID (for notes)</label><input id="gh-rel-sprint" placeholder="optional"></div>
+              </div>
+              <button class="btn primary" onclick="createRelease()">Create Release</button>
+            </div>
+          </div>
+        </div>
+      </section>
     </main>
   </div>
 
@@ -630,6 +737,7 @@
     tasks: ['Tasks', 'Everything the team is carrying'],
     fleet: ['Fleet', 'Workers, host rotation and dispatch'],
     automations: ['Sprints', 'Bulk sequential task runs — one at a time'],
+    github: ['GitHub', 'PRs, issues, workflows and releases'],
   };
 
   const state = {
@@ -646,6 +754,7 @@
       queueSel: new Set(), queueTouched: false,
       runner: null, lastFeed: [], openFeed: new Set(),
     },
+    github: { prs: [], stats: null, repos: [], configured: false },
   };
 
   /* ---------------- basics ---------------- */
@@ -717,6 +826,7 @@
     if (push && location.hash !== '#' + view) history.replaceState(null, '', '#' + view);
     if (view === 'fleet') loadFleet();
     if (view === 'automations') loadAutomations();
+    if (view === 'github') loadGitHub();
     if ((view === 'tasks' || view === 'calendar') && !state.tasks.length) loadTasks();
   }
 
@@ -730,8 +840,13 @@
   async function checkHealth() {
     try {
       const data = await api('/api/health');
-      setEngine('pill-kilo', 'pill-kilo-text', data.kiloStatus === 'online', 'Kilo');
-      setEngine('pill-ollama', 'pill-ollama-text', data.ollamaStatus === 'online', 'Ollama');
+      // /api/health returns engines:{kilo,ollama} booleans; older builds used
+      // kiloStatus/ollamaStatus strings. Support both so the pills are correct.
+      const eng = data.engines || {};
+      const kiloOn = typeof eng.kilo === 'boolean' ? eng.kilo : data.kiloStatus === 'online';
+      const ollamaOn = typeof eng.ollama === 'boolean' ? eng.ollama : data.ollamaStatus === 'online';
+      setEngine('pill-kilo', 'pill-kilo-text', kiloOn, 'Kilo');
+      setEngine('pill-ollama', 'pill-ollama-text', ollamaOn, 'Ollama');
     } catch {
       setEngine('pill-kilo', 'pill-kilo-text', false, 'Kilo');
       setEngine('pill-ollama', 'pill-ollama-text', false, 'Ollama');
@@ -1750,6 +1865,163 @@
     };
     render();
     input.focus();
+  }
+
+  /* ---------------- GitHub ---------------- */
+  async function loadGitHub() {
+    try {
+      const [prs, stats, repos] = await Promise.all([
+        api('/api/github/prs/tracked').catch(() => ({ prs: [] })),
+        api('/api/github/stats?owner=' + (state.github.repos[0]?.owner || '') + '&repo=' + (state.github.repos[0]?.name || '')).catch(() => null),
+        api('/api/github/manage/repos').catch(() => ({ repos: [] })),
+      ]);
+      state.github.prs = prs.prs || [];
+      state.github.stats = stats;
+      state.github.repos = repos.repos || [];
+      state.github.configured = true;
+      renderGitHub();
+    } catch (err) {
+      state.github.configured = false;
+      renderGitHub();
+    }
+  }
+
+  function renderGitHub() {
+    renderGitHubPRs();
+    renderGitHubStats();
+    renderGitHubRepos();
+  }
+
+  function renderGitHubPRs() {
+    const el = document.getElementById('gh-pr-list');
+    if (!el) return;
+    const prs = state.github.prs || [];
+    if (!prs.length) {
+      el.innerHTML = emptyState('🐙', 'No tracked PRs', 'Add a repo and refresh to track pull requests.');
+      return;
+    }
+    const byRepo = {};
+    for (const pr of prs) {
+      const key = `${pr.owner}/${pr.repo}`;
+      (byRepo[key] = byRepo[key] || []).push(pr);
+    }
+    el.innerHTML = Object.entries(byRepo).map(([repo, list]) => `
+      <div class="pool-group">
+        <div class="pool-group-head">${escapeHtml(repo)} <span class="pill">${list.length}</span></div>
+        ${list.map(pr => `
+          <div class="pool-row">
+            <div class="pool-row-main">
+              <div class="pool-row-title"><a href="${attr(pr.html_url)}" target="_blank">#${pr.number} ${escapeHtml(pr.title)}</a></div>
+              <div class="pool-row-meta">${escapeHtml(pr.head || '')} → ${escapeHtml(pr.base || '')} · <span class="badge ${pr.state === 'open' ? 'ok' : ''}">${escapeHtml(pr.state || '')}</span> ${pr.review_state ? '· review: ' + escapeHtml(pr.review_state) : ''}</div>
+            </div>
+          </div>`).join('')}
+      </div>`).join('');
+  }
+
+  function renderGitHubStats() {
+    const el = document.getElementById('gh-stats');
+    if (!el) return;
+    const s = state.github.stats;
+    if (!s) { el.innerHTML = '<div class="empty-hint">No stats yet — add a repo and refresh.</div>'; return; }
+    el.innerHTML = `
+      <div class="stat"><div class="stat-val">${s.openPRs || 0}</div><div class="stat-label">Open PRs</div></div>
+      <div class="stat"><div class="stat-val">${s.mergedPRs30d || 0}</div><div class="stat-label">Merged (30d)</div></div>
+      <div class="stat"><div class="stat-val">${s.openIssues || 0}</div><div class="stat-label">Open Issues</div></div>
+      <div class="stat"><div class="stat-val">${s.syncedIssues || 0}</div><div class="stat-label">Synced</div></div>`;
+  }
+
+  function renderGitHubRepos() {
+    const el = document.getElementById('gh-repo-list');
+    if (!el) return;
+    const repos = state.github.repos || [];
+    if (!repos.length) { el.innerHTML = '<div class="empty-hint">No repos configured.</div>'; return; }
+    el.innerHTML = repos.map(r => `
+      <div class="pool-row">
+        <div class="pool-row-main">
+          <div class="pool-row-title">${escapeHtml(r.owner)}/${escapeHtml(r.name)}</div>
+          <div class="pool-row-meta">${escapeHtml(r.default_branch || 'main')} · ${escapeHtml(r.permissions || '')}</div>
+        </div>
+        <button class="btn sm ghost" onclick="removeGitHubRepo('${attr(r.id)}')">Remove</button>
+      </div>`).join('');
+  }
+
+  async function refreshGitHub() { await loadGitHub(); toast('GitHub refreshed'); }
+
+  async function createGitHubIssue() {
+    try {
+      await api('/api/github/issues', { method: 'POST', body: JSON.stringify({
+        owner: document.getElementById('gh-issue-owner').value,
+        repo: document.getElementById('gh-issue-repo').value,
+        title: document.getElementById('gh-issue-title').value,
+        body: document.getElementById('gh-issue-body').value,
+        labels: document.getElementById('gh-issue-labels').value,
+        assignees: document.getElementById('gh-issue-assignees').value,
+      })});
+      toast('Issue created');
+      document.getElementById('gh-issue-title').value = '';
+      document.getElementById('gh-issue-body').value = '';
+    } catch (err) { toast('Could not create issue: ' + err.message, true); }
+  }
+
+  async function addGitHubRepo() {
+    try {
+      await api('/api/github/manage/repos', { method: 'POST', body: JSON.stringify({
+        owner: document.getElementById('gh-repo-owner').value,
+        name: document.getElementById('gh-repo-name').value,
+        token: document.getElementById('gh-repo-token').value,
+        default_branch: document.getElementById('gh-repo-branch').value,
+        permissions: document.getElementById('gh-repo-perms').value,
+      })});
+      toast('Repo added');
+      document.getElementById('gh-repo-token').value = '';
+      await loadGitHub();
+    } catch (err) { toast('Could not add repo: ' + err.message, true); }
+  }
+
+  async function removeGitHubRepo(id) {
+    try {
+      await api('/api/github/manage/repos/' + id, { method: 'DELETE' });
+      toast('Repo removed');
+      await loadGitHub();
+    } catch (err) { toast('Could not remove repo: ' + err.message, true); }
+  }
+
+  async function createSprintPR() {
+    try {
+      const sprintId = document.getElementById('gh-sprint-id').value;
+      await api('/api/github/sprints/' + sprintId + '/pr', { method: 'POST', body: JSON.stringify({
+        owner: document.getElementById('gh-pr-owner').value,
+        repo: document.getElementById('gh-pr-repo').value,
+        head: document.getElementById('gh-pr-head').value,
+        base: document.getElementById('gh-pr-base').value,
+        title: document.getElementById('gh-pr-title').value,
+      })});
+      toast('PR created from sprint');
+    } catch (err) { toast('Could not create PR: ' + err.message, true); }
+  }
+
+  async function dispatchWorkflow() {
+    try {
+      await api('/api/github/workflows/dispatch', { method: 'POST', body: JSON.stringify({
+        owner: document.getElementById('gh-wf-owner').value,
+        repo: document.getElementById('gh-wf-repo').value,
+        workflow: document.getElementById('gh-wf-name').value,
+        ref: document.getElementById('gh-wf-ref').value,
+      })});
+      toast('Workflow dispatched');
+    } catch (err) { toast('Could not dispatch workflow: ' + err.message, true); }
+  }
+
+  async function createRelease() {
+    try {
+      await api('/api/github/releases', { method: 'POST', body: JSON.stringify({
+        owner: document.getElementById('gh-rel-owner').value,
+        repo: document.getElementById('gh-rel-repo').value,
+        tag: document.getElementById('gh-rel-tag').value,
+        sprintId: document.getElementById('gh-rel-sprint').value,
+      })});
+      toast('Release created');
+    } catch (err) { toast('Could not create release: ' + err.message, true); }
   }
 
   /* ---------------- wiring ---------------- */

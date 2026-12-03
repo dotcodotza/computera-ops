@@ -18,6 +18,7 @@
   "dependencies": {
     "@deepseek-ai/dsh": "^0.2.2-rc.5",
     "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
     "exa-js": "2.29.0",
     "express": "^4.19.2",
     "fs-extra": "^11.2.0",

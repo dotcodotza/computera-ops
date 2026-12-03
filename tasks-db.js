@@ -140,6 +140,11 @@ function rowToTask(row) {
     result: row.result || null,
     parent_id: row.parent_id || null,
     sprint_id: row.sprint_id || null,
+    github_owner: row.github_owner || null,
+    github_repo: row.github_repo || null,
+    github_issue_number: row.github_issue_number || null,
+    github_url: row.github_url || null,
+    github_pr_number: row.github_pr_number || null,
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
@@ -232,6 +237,13 @@ export function getTask(id) {
   return rowToTask(db.prepare('SELECT * FROM tasks WHERE id = ?').get(id));
 }
 
+// GitHub issue linkage: find the task created from a specific issue.
+export function getTaskByGitHub(owner, repo, issueNumber) {
+  return rowToTask(db.prepare(
+    'SELECT * FROM tasks WHERE github_owner = ? AND github_repo = ? AND github_issue_number = ?'
+  ).get(String(owner), String(repo), Number(issueNumber)));
+}
+
 export function createTask(input = {}) {
   const now = new Date().toISOString();
   const task = {
@@ -254,6 +266,11 @@ export function createTask(input = {}) {
     result: null,
     parent_id: input.parent_id ? String(input.parent_id) : null,
     sprint_id: input.sprint_id ? String(input.sprint_id) : null,
+    github_owner: input.github_owner ? String(input.github_owner) : null,
+    github_repo: input.github_repo ? String(input.github_repo) : null,
+    github_issue_number: input.github_issue_number ? Number(input.github_issue_number) : null,
+    github_url: input.github_url ? String(input.github_url) : null,
+    github_pr_number: input.github_pr_number ? Number(input.github_pr_number) : null,
     created_at: now,
     updated_at: now,
   };
@@ -261,11 +278,13 @@ export function createTask(input = {}) {
     INSERT INTO tasks (id, title, description, status, priority, agent, assignee, due_date, tags,
                        kilo_session_id, last_message_id, last_run_at, needs, assigned_worker,
                        attempts, blocked_reason, result, parent_id,
-                       sprint_id, created_at, updated_at)
+                       sprint_id, github_owner, github_repo, github_issue_number, github_url, github_pr_number,
+                       created_at, updated_at)
     VALUES (:id, :title, :description, :status, :priority, :agent, :assignee, :due_date, :tags,
             :kilo_session_id, :last_message_id, :last_run_at, :needs, :assigned_worker,
             :attempts, :blocked_reason, :result, :parent_id,
-            :sprint_id, :created_at, :updated_at)
+            :sprint_id, :github_owner, :github_repo, :github_issue_number, :github_url, :github_pr_number,
+            :created_at, :updated_at)
   `).run(task);
   return getTask(task.id);
 }
@@ -296,6 +315,11 @@ export function updateTask(id, patch = {}) {
   if ('result' in patch) next.result = patch.result ? String(patch.result) : null;
   if ('parent_id' in patch) next.parent_id = patch.parent_id ? String(patch.parent_id) : null;
   if ('sprint_id' in patch) next.sprint_id = patch.sprint_id ? String(patch.sprint_id) : null;
+  if ('github_owner' in patch) next.github_owner = patch.github_owner ? String(patch.github_owner) : null;
+  if ('github_repo' in patch) next.github_repo = patch.github_repo ? String(patch.github_repo) : null;
+  if ('github_issue_number' in patch) next.github_issue_number = patch.github_issue_number ? Number(patch.github_issue_number) : null;
+  if ('github_url' in patch) next.github_url = patch.github_url ? String(patch.github_url) : null;
+  if ('github_pr_number' in patch) next.github_pr_number = patch.github_pr_number ? Number(patch.github_pr_number) : null;
 
   db.prepare(`
     UPDATE tasks SET title = :title, description = :description, status = :status, priority = :priority,
@@ -303,7 +327,10 @@ export function updateTask(id, patch = {}) {
       kilo_session_id = :kilo_session_id, last_message_id = :last_message_id, last_run_at = :last_run_at,
       needs = :needs, assigned_worker = :assigned_worker, attempts = :attempts,
       blocked_reason = :blocked_reason, result = :result,
-      parent_id = :parent_id, sprint_id = :sprint_id, updated_at = :updated_at
+      parent_id = :parent_id, sprint_id = :sprint_id,
+      github_owner = :github_owner, github_repo = :github_repo, github_issue_number = :github_issue_number,
+      github_url = :github_url, github_pr_number = :github_pr_number,
+      updated_at = :updated_at
     WHERE id = :id
   `).run({
     id,
@@ -325,6 +352,11 @@ export function updateTask(id, patch = {}) {
     result: next.result || null,
     parent_id: next.parent_id || null,
     sprint_id: next.sprint_id || null,
+    github_owner: next.github_owner || null,
+    github_repo: next.github_repo || null,
+    github_issue_number: next.github_issue_number || null,
+    github_url: next.github_url || null,
+    github_pr_number: next.github_pr_number || null,
     updated_at: new Date().toISOString(),
   });
   return getTask(id);
